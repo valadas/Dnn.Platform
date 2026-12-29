@@ -121,7 +121,7 @@ namespace Dnn.AuthServices.Jwt.Components.Common.Controllers
             }
 
             var authorization = this.ValidateAuthHeader(request?.Headers.Authorization);
-            return string.IsNullOrEmpty(authorization) ? null : this.ValidateAuthorizationValue(authorization);
+            return string.IsNullOrEmpty(authorization) ? null : this.ValidateAuthorizationValue(authorization, request);
         }
 
         /// <inheritdoc />
@@ -199,6 +199,12 @@ namespace Dnn.AuthServices.Jwt.Components.Common.Controllers
             if (!valid)
             {
                 Logger.LogTrace("login status {status}", status);
+                return EmptyWithError("bad-credentials");
+            }
+
+            if (this.IsAdminUserFromBannedIp(userInfo, portalSettings, request))
+            {
+                Logger.LogTrace("JWT login rejected by IP filter for user {userId}", userInfo.UserID);
                 return EmptyWithError("bad-credentials");
             }
 
@@ -310,6 +316,14 @@ namespace Dnn.AuthServices.Jwt.Components.Common.Controllers
                 Logger.LogTrace("Mismatch token and user");
 
                 return EmptyWithError("bad-token");
+            }
+
+            var portalSettings = PortalController.Instance.GetCurrentSettings();
+            if (portalSettings != null && this.IsAdminUserFromBannedIp(userInfo, portalSettings, request))
+            {
+                this.DataProvider.DeleteToken(sessionId);
+                Logger.LogTrace("JWT session revoked by IP filter for user {userId}", userInfo.UserID);
+                return EmptyWithError("bad-credentials");
             }
 
             return this.UpdateToken(renewalToken, persistedToken, userInfo);
@@ -551,7 +565,7 @@ namespace Dnn.AuthServices.Jwt.Components.Common.Controllers
             return authorization;
         }
 
-        private string ValidateAuthorizationValue(string authorization)
+        private string ValidateAuthorizationValue(string authorization, HttpRequestMessage request)
         {
             var parts = authorization.Split('.');
             if (parts.Length < 3)
@@ -581,7 +595,27 @@ namespace Dnn.AuthServices.Jwt.Components.Common.Controllers
             }
 
             var userInfo = this.TryGetUser(jwt, true);
-            return userInfo?.Username;
+            if (userInfo == null)
+            {
+                return null;
+            }
+
+            var portalSettings = PortalController.Instance.GetCurrentSettings();
+            if (portalSettings != null && this.IsAdminUserFromBannedIp(userInfo, portalSettings, request))
+            {
+                this.DataProvider.DeleteToken(GetJwtSessionValue(jwt));
+                Logger.LogTrace("JWT session revoked by IP filter for user {userId}", userInfo.UserID);
+                return null;
+            }
+
+            return userInfo.Username;
+        }
+
+        private bool IsAdminUserFromBannedIp(UserInfo userInfo, IPortalSettings portalSettings, HttpRequestMessage request)
+        {
+            return this.hostSettings.EnableIPChecking
+                && (userInfo.IsSuperUser || userInfo.IsInRole(portalSettings.AdministratorRoleName))
+                && IPFilterController.Instance.IsIPBanned(request.GetIPAddress() ?? string.Empty);
         }
 
         private bool IsValidSchemeType(JsonWebToken token)
